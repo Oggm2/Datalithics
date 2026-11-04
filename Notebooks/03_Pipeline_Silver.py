@@ -163,9 +163,24 @@ n_distinct = spark.sql("SELECT COUNT(*) AS n FROM (SELECT DISTINCT * FROM worksp
 remaining_dups = s['total'] - n_distinct
 
 now = datetime.now(timezone.utc)
+
+# run_id de la ejecución: si el orquestador (05) mantiene el lock activo, se usa ese
+# lock_token (mismo ID que el KPI snapshot → dq_results ↔ snapshot ↔ lock se unen);
+# si no, se genera un standalone-* (03 ejecutado suelto). No se confía en variables
+# compartidas vía %run: el contexto NO se propaga al notebook %run-eado en este
+# runtime (verificado 2026-11-04), así que el ID se resuelve por dato, no por variable.
+import uuid as _uuid
+_lock = spark.sql("""
+SELECT lock_token FROM workspace.default.taco_bueno_pipeline_lock
+WHERE released_at IS NULL
+ORDER BY acquired_at DESC
+LIMIT 1
+""").collect()
+pipeline_run_id = _lock[0]['lock_token'] if _lock else f"standalone-{now.strftime('%Y%m%dT%H%M%S')}-{_uuid.uuid4().hex[:8]}"
+
 def mk(name, rule, observed, expected, ok, action, warn_only=False):
     status = "PASS" if ok else ("WARN" if warn_only else "FAIL")
-    return (now, "silver", name, rule, str(observed), expected, status, action)
+    return (now, "silver", name, rule, str(observed), expected, status, action, pipeline_run_id)
 
 # (Corrección: antes este assignment estaba DENTRO de la lista — SyntaxError que rompió
 # la corrida del Job Semanal del 28-oct; ahora va antes de la lista.)
@@ -208,11 +223,18 @@ checks = [
 spark.sql("""
 CREATE TABLE IF NOT EXISTS workspace.default.taco_bueno_dq_results (
   checked_at TIMESTAMP, layer STRING, check_name STRING, rule STRING,
-  observed STRING, expected STRING, status STRING, action STRING
+  observed STRING, expected STRING, status STRING, action STRING,
+  run_id STRING COMMENT 'ID de la corrida: lock_token del orquestador (05) o standalone-*'
 )""")
+# Tabla ya existente sin run_id (las filas históricas quedan en NULL): añadir la
+# columna de forma aditiva e idempotente (ADD COLUMN IF NOT EXISTS no es parseable
+# por spark.sql en este runtime).
+_dq_cols = {r['col_name'] for r in spark.sql("DESCRIBE TABLE workspace.default.taco_bueno_dq_results").collect()}
+if 'run_id' not in _dq_cols:
+    spark.sql("""ALTER TABLE workspace.default.taco_bueno_dq_results ADD COLUMNS (run_id STRING COMMENT 'ID de la corrida: lock_token del orquestador (05) o standalone-*')""")
 spark.sql("DELETE FROM workspace.default.taco_bueno_dq_results WHERE layer = 'silver'")
 dq = spark.createDataFrame(checks,
-    schema="checked_at timestamp, layer string, check_name string, rule string, observed string, expected string, status string, action string")
+    schema="checked_at timestamp, layer string, check_name string, rule string, observed string, expected string, status string, action string, run_id string")
 dq.write.mode("append").saveAsTable("workspace.default.taco_bueno_dq_results")
 
 n_fail = sum(1 for c in checks if c[6] == "FAIL")
