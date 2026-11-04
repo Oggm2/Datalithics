@@ -51,8 +51,9 @@ Taco Bueno es una cadena de restaurantes de comida rápida con 119 tiendas en EE
   • Ejecuta 03 → 04 secuencialmente
   • Guard de concurrencia: lock en taco_bueno_pipeline_lock (TTL 30 min — Fase 3)
    • Verifica 30 DQ checks (asserts)
-   • Guarda KPI snapshot por cada corrida (columna metric_convention desde Fase 3)
-  • 3 Jobs programados: semanal, quincenal, mensual
+   • Guarda KPI snapshot por cada corrida (metric_convention y run_id desde Fase 3)
+   • run_id = lock_token: dq_results ↔ kpi_snapshot ↔ lock unidos por corrida (Fase 3.1)
+   • Jobs: mensual ACTIVO (timeout 3600s); semanal/quincenal pausados (2026-11-04)
 ```
 
 ### Transformaciones clave (capa por capa)
@@ -120,8 +121,8 @@ Cada corrida del pipeline ejecuta 30 validaciones automáticas (12 Silver + 18 G
 - La columna `dq_fail` del KPI snapshot contaba `status <> 'PASS'` (incluía WARN) → **resuelto en Fase 3**: ahora cuenta solo status = FAIL.
 
 **Gobernanza:**
-- `taco_bueno_dq_results` — bitácora central con layer, regla, valor observado, esperado y status (PASS/WARN/FAIL)
-- `taco_bueno_kpi_snapshot` — historial append-only de cada corrida con KPIs globales
+- `taco_bueno_dq_results` — bitácora central con layer, regla, valor observado, esperado, status (PASS/WARN/FAIL) y run_id de la corrida (Fase 3.1)
+- `taco_bueno_kpi_snapshot` — historial append-only de cada corrida con KPIs globales y run_id (= lock_token)
 - `taco_bueno_silver_quarantine` — registros excluidos con la misma schema (no se eliminan silenciosamente)
 
 ---
@@ -143,11 +144,11 @@ Cada corrida del pipeline ejecuta 30 validaciones automáticas (12 Silver + 18 G
 
 ## 5. Orquestación (Lakeflow Jobs)
 
-| Job | Trigger | Cadencia |
-|---|---|---|
-| Taco Bueno - Semanal | Cada 1 semana | `semanal` |
-| Taco Bueno - Quincenal | Cada 2 semanas | `quincenal` |
-| Taco Bueno - Mensual | 1° del mes, 09:00 (CDMX) | `mensual` |
+| Job | Trigger | Cadencia | Estado (2026-11-04) |
+|---|---|---|---|
+| Taco Bueno - Mensual | 1° del mes, 09:00 (CDMX) | `mensual` | **Activo** — único en producción (timeout 3600s en Job y tarea) |
+| Taco Bueno - Semanal | Cada 1 semana | `semanal` | Pausado (redundante; fuente estática) |
+| Taco Bueno - Quincenal | Cada 2 semanas | `quincenal` | Pausado (redundante; fuente estática) |
 
 **Manejo de fallos y reruns:**
 - Silver falla → Gold no ejecuta (dependencia secuencial vía `%run`)
@@ -159,9 +160,11 @@ Cada corrida del pipeline ejecuta 30 validaciones automáticas (12 Silver + 18 G
 **Hallazgos de auditoría sobre los Jobs (2026-10-28) y su resolución en Fase 3:**
 - La corrida periódica del Job **Semanal falló** (RUN_EXECUTION_ERROR, 01:29–01:36 UTC) antes de llegar a la capa Gold: no hay CTAS de Gold ni fila en el KPI snapshot en ese periodo. **Causa raíz encontrada y corregida en Fase 3**: un SyntaxError en 03_Pipeline_Silver (el assignment de `today_str` estaba dentro de una lista). **No hay notificaciones configuradas** (email/webhook) — ver Roadmap.
 - Se observaron **ejecuciones solapadas** del pipeline sobre las mismas tablas (dos CTAS de Silver en la misma ventana a las 00:19/00:21, y de nuevo a las 01:32/01:34 durante la corrida fallida); `max_concurrent_runs=1` solo aplica por Job. **Resuelto en Fase 3**: el guard de concurrencia (`taco_bueno_pipeline_lock`, TTL 30 min) bloquea una segunda ejecución mientras otra está en curso.
-- Los **3 Jobs son redundantes entre sí**: ejecutan exactamente el mismo pipeline completo (~5 min, full recompute) sobre una fuente estática (597 CSVs ya cargados). Se crearon como prueba de cadencias; para producción basta mantener uno y pausar los otros dos (ver Roadmap).
+- Los **3 Jobs son redundantes entre sí**: ejecutan exactamente el mismo pipeline completo (~5 min, full recompute) sobre una fuente estática (597 CSVs ya cargados). Se crearon como prueba de cadencias; para producción basta mantener uno y pausar los otros dos (ver Roadmap). **Resuelto (2026-11-04)**: solo Mensual queda activo.
 
 **Run de validación de Fase 3 (2026-10-28, interactivo, cadencia `manual`):** pipeline completo 03→04→asserts→snapshot en ~12 min (03:02–03:14 UTC). 30 checks DQ: 28 PASS, 2 WARN (documentadas), 0 FAIL. Gold republicada a nivel check; snapshot registrado con `metric_convention='check_level'`: 13,780,225 órdenes, revenue_gross $191.66M, descuento $4.61M (2.41%), ticket $13.91. Lock liberado correctamente.
+
+**Fase 3.1 (2026-11-04): trazabilidad con `run_id`.** `dq_results`, `kpi_snapshot` y `pipeline_lock` comparten el lock_token como ID de ejecución — cada check DQ queda unido a su corrida y su snapshot. El ID se resuelve **por dato** (el lock activo en la tabla), no por variables: el contexto de 05 NO se propaga a los notebooks %run-eados en este runtime (verificado). Validado con corrida completa: 30 checks (28 PASS, 2 WARN, 0 FAIL) unidos al run c18d75dc…. Además se consolidó la orquestación: solo el Job Mensual queda activo (timeout 3600s en Job y tarea); Semanal y Quincenal pausados; serverless reintenta fallos transitorios por defecto. Pendiente: notificaciones email (faltan destinatarios).
 
 ---
 
@@ -395,8 +398,8 @@ Datalithics - Taco Bueno Challenge/
 | `taco_bueno_gold_hourly` | Gold | 24 | Métricas por hora del día |
 | `taco_bueno_gold_dayofweek` | Gold | 7 | Métricas por día de la semana |
 | `taco_bueno_gold_promo_effectiveness` | Gold | — | Efectividad producto × canal |
-| `taco_bueno_dq_results` | Governance | 30 | Bitácora de DQ checks (12 Silver + 18 Gold) |
-| `taco_bueno_kpi_snapshot` | Governance | — | Historial append-only de corridas (columna `metric_convention` desde Fase 3) |
+| `taco_bueno_dq_results` | Governance | 30 | Bitácora de DQ checks (12 Silver + 18 Gold) con run_id por corrida |
+| `taco_bueno_kpi_snapshot` | Governance | — | Historial append-only de corridas (columnas `metric_convention` y `run_id`) |
 | `taco_bueno_pipeline_lock` | Governance | — | Lock de concurrencia de Fase 3 (TTL 30 min) |
 
 ---
@@ -406,8 +409,9 @@ Datalithics - Taco Bueno Challenge/
 - [x] Auditoría final de métricas y reconciliación de filas (2026-10-28) — ver secciones 2 y 8
 - [x] **Corregir las tablas Gold a nivel check/ítem** (Fase 3, 2026-10-28): `revenue_gross`/`revenue_net` con MAX(total) una vez por orden, `discount_amount_check`/`_item`, orders con clave store+date+check (13,780,225), `gold_channel` con canal dominante — verificado con run completo (30 checks, 0 FAIL) e integrado al notebook 06
 - [x] Investigar la corrida fallida del Job Semanal (run 443911298462218): causa raíz = SyntaxError en 03 (`today_str` asignado dentro de una lista); corregido en Fase 3. Además se añadió el lock de concurrencia contra escrituras solapadas
+- [x] **run_id en la bitácora DQ** (Fase 3.1, 2026-11-04): dq_results, kpi_snapshot y pipeline_lock unidos por el lock_token; resuelto por dato (lock activo) porque las variables no cruzan el %run
+- [x] Consolidar la orquestación en UN Job (2026-11-04): Mensual activo; Semanal y Quincenal pausados, con timeout 3600s en los tres (Job y tarea)
 - [ ] Notificaciones email/webhook cuando un Job falle (la corrida semanal del 28-oct falló y nadie fue alertado)
-- [ ] Consolidar la orquestación en UN Job (pausar quincenal y mensual); el lock ya evita escrituras simultáneas, pero la redundancia sigue gastando compute
 - [ ] Procesamiento incremental en Silver (vs. full recompute)
 - [ ] Dashboard Lakeview sobre las tablas Gold
 - [x] Re-análisis de H8 con descuentos a nivel ítem (atribución correcta) — hecho en la auditoría (≈$80K a nivel ítem, ver H8) y re-evaluado en el notebook 06 (Fase 3)

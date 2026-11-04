@@ -352,9 +352,9 @@ Archivo: 04_Pipeline_Gold, tablas Gold
 
 1. Arquitectura Medallion — Diagrama del README
 2. Reconciliación raw→silver — Output del notebook 03
-3. DQ results — SELECT FROM taco_bueno_dq_results (27 rows, all PASS)
+3. DQ results — SELECT FROM taco_bueno_dq_results (30 rows: 28 PASS + 2 WARN documentadas)
 4. KPI snapshot — SELECT FROM taco_bueno_kpi_snapshot ORDER BY run_ts DESC
-5. Jobs UI — 3 Jobs en Databricks
+5. Jobs UI — 3 Jobs en Databricks (solo Mensual activo; Semanal/Quincenal pausados)
 6. Job run history — Runs SUCCESS
 7. Liquid clustering — SHOW TBLPROPERTIES taco_bueno_silver
 8. EDA charts — 3 gráficas del notebook 02
@@ -364,14 +364,36 @@ Archivo: 04_Pipeline_Gold, tablas Gold
 ### Queries de verificación en vivo (para Q&A)
 
 ```sql
-SELECT layer, COUNT(*) AS checks, SUM(CASE WHEN status != 'PASS' THEN 1 ELSE 0 END) AS fails
+SELECT layer, COUNT(*) AS checks, SUM(CASE WHEN status = 'FAIL' THEN 1 ELSE 0 END) AS fails
 FROM workspace.default.taco_bueno_dq_results GROUP BY layer;
 
-SELECT SUM(revenue) FROM workspace.default.taco_bueno_gold_monthly;
-SELECT ROUND(SUM(total), 2) FROM workspace.default.taco_bueno_silver WHERE transaction_type != 'Void';
+SELECT SUM(revenue_gross) FROM workspace.default.taco_bueno_gold_monthly;
+SELECT ROUND(SUM(check_total), 2) AS silver_check_level FROM (
+  SELECT MAX(total) AS check_total FROM workspace.default.taco_bueno_silver
+  WHERE transaction_type != 'Void' GROUP BY store_id, date, check_number
+);
+
+-- Trazabilidad por corrida (Fase 3.1): checks de la última corrida, unidos por run_id
+SELECT layer, status, COUNT(*) FROM workspace.default.taco_bueno_dq_results
+WHERE run_id = (SELECT run_id FROM workspace.default.taco_bueno_kpi_snapshot ORDER BY run_ts DESC LIMIT 1)
+GROUP BY 1, 2;
 
 SHOW TBLPROPERTIES workspace.default.taco_bueno_silver;
 ```
+
+---
+
+## 13. Estado post-auditoría (actualización 2026-11-04)
+
+Lo encontrado en esta auditoría se corrigió después en las Fases 3 y 3.1 (detalle en PROJECT_SUMMARY.md y README.md):
+
+- ✅ **Fix 2 (DQ dinámico):** los 12 checks de Silver usan umbrales dinámicos (volumen vs referencia histórica, rango de fechas vs hoy); el check de volumen pasó de assert duro a WARN.
+- ✅ **Fix 9 (montos a nivel check/ítem):** tablas Gold republicadas con `revenue_gross`/`revenue_net` (MAX una vez por orden, clave store+date+check), `discount_amount_check`/`_item`, `gold_channel` con canal dominante. Verificado con run completo 2026-10-28: 13,780,225 órdenes, $191.66M, 0 FAIL.
+- ✅ **DQ ampliado:** 30 checks (12 Silver + 18 Gold) con semántica PASS/WARN/FAIL; 2 WARN documentadas (71 checks con montos inconsistentes, 0.0005%; 58 checks multicanal).
+- ✅ **Corrida fallida del Job Semanal:** causa raíz corregida (SyntaxError en 03) + lock de concurrencia (`taco_bueno_pipeline_lock`, TTL 30 min).
+- ✅ **Orquestación consolidada (2026-11-04):** solo Mensual activo (timeout 3600s en Job y tarea); Semanal y Quincenal pausados; serverless reintenta fallos transitorios por defecto.
+- ✅ **Fase 3.1 — run_id (2026-11-04):** `dq_results`, `kpi_snapshot` y `pipeline_lock` comparten el lock_token como ID de ejecución, resuelto por dato (el lock activo) porque las variables no cruzan el %run.
+- ⬜ **Pendiente:** notificaciones email/webhook (faltan destinatarios), Silver incremental, dashboard Lakeview, experimentos A/B.
 
 ---
 

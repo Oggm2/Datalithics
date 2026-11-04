@@ -36,9 +36,10 @@ Analysis of promotions and discounts across ~65M Taco Bueno POS transactions (Ja
  02_EDA (section 8)            06_Analisis_Hipotesis (H1–H8)
 
  Governance and observability:
- • taco_bueno_dq_results   — central DQ log (12 silver + 15 gold, all PASS)
- • taco_bueno_kpi_snapshot — append-only run history (KPIs + cadence)
- • 05_Pipeline_Job         — orchestrator; run by 3 scheduled Jobs
+  • taco_bueno_dq_results    — central DQ log (12 silver + 18 gold; run_id per row)
+  • taco_bueno_kpi_snapshot   — append-only run history (KPIs + cadence + run_id)
+  • taco_bueno_pipeline_lock  — concurrency lock, TTL 30 min (run_id = lock_token)
+  • 05_Pipeline_Job            — orchestrator; active Job: Mensual (Semanal/Quincenal paused)
 ```
 
 > Notebook filenames are in Spanish; they are the actual workspace file names.
@@ -49,28 +50,28 @@ Analysis of promotions and discounts across ~65M Taco Bueno POS transactions (Ja
 | --- | --- |
 | `01_Limpieza_Datos` | Phase 1: cleaning rules and type definitions (source of `taco_bueno_clean_data`) |
 | `02_EDA` | Business EDA. Sections 1–7 on the cleaned table; **section 8** on the Gold tables |
-| `03_Pipeline_Silver` | Production pipeline Bronze → Silver (dedup, casts, quarantine, 12 DQ checks) |
-| `04_Pipeline_Gold` | Production pipeline Silver → Gold (6 tables + 15 reconciliation DQ checks) |
-| `05_Pipeline_Job` | Orchestrator: `%run` 03 → 04, final validation (asserts) and KPI snapshot |
+| `03_Pipeline_Silver` | Production pipeline Bronze → Silver (dedup, casts, quarantine, 12 DQ checks with dynamic thresholds) |
+| `04_Pipeline_Gold` | Production pipeline Silver → Gold (6 tables + 18 reconciliation DQ checks; check-level metrics) |
+| `05_Pipeline_Job` | Orchestrator: concurrency lock → `%run` 03 → 04, final validation (asserts) and KPI snapshot (with run_id) |
 | `06_Analisis_Hipotesis` | Hypothesis exploration H1–H8 on Gold (read-only; not part of the pipeline) |
 
 ## Orchestration (Lakeflow Jobs)
 
-Three Jobs run the same `05_Pipeline_Job` orchestrator with the `pipeline_cadence` parameter to tag each run:
+Three Jobs exist with the same `05_Pipeline_Job` orchestrator (the `pipeline_cadence` parameter tags each run). Since the source dataset is static, only one is active — the others are paused to avoid redundant full recomputes (2026-11-04):
 
-| Job | Trigger | `pipeline_cadence` |
-| --- | --- | --- |
-| Taco Bueno Pricing Pipeline - Semanal (Weekly) | every 1 week | `semanal` |
-| Taco Bueno Pricing Pipeline - Quincenal (Biweekly) | every 2 weeks | `quincenal` |
-| Taco Bueno Pricing Pipeline - Mensual (Monthly) | cron: 1st of month, 09:00 (Mexico City) | `mensual` |
+| Job | Trigger | `pipeline_cadence` | Status |
+| --- | --- | --- | --- |
+| Taco Bueno Pricing Pipeline - Mensual (Monthly) | cron: 1st of month, 09:00 (Mexico City) | `mensual` | **ACTIVE** (timeout 3600s, job + task) |
+| Taco Bueno Pricing Pipeline - Semanal (Weekly) | every 1 week | `semanal` | paused |
+| Taco Bueno Pricing Pipeline - Quincenal (Biweekly) | every 2 weeks | `quincenal` | paused |
 
-Each run appends one row to `taco_bueno_kpi_snapshot` with its `trigger_cadence` (or `manual` when run interactively). The pipeline is **idempotent**: a rerun never duplicates rows or double-counts revenue.
+Each run appends one row to `taco_bueno_kpi_snapshot` with its `trigger_cadence` (or `manual` when run interactively) and a `run_id` — the concurrency lock's token, also stamped on every DQ row, so `dq_results`, the snapshot and the lock share the same execution ID. The pipeline is **idempotent**: a rerun never duplicates rows or double-counts revenue.
 
 ## Key dataset figures (non-Void base)
 
 * Period: 2025-01-22 to 2026-09-27 (21 full months)
 * 64,862,789 transaction lines · 13,780,225 real orders (store+date+check; store+check keys undercount by ~52K because `check_number` is reused across dates) · 119 stores (115 concurrent max per month)
-* Gross revenue at check level **$191.66M** · real average ticket **$13.91**. The Gold tables use the per-line convention — `total` is the check amount repeated on every line — which inflates revenue ×6.0 ($1,150.14M) and discounts ×5.2; shares and rates remain valid
+* Gross revenue at check level **$191.66M** · real average ticket **$13.91**. Since Phase 3 the Gold tables are check-level (`revenue_gross` = MAX(total) once per order); the old per-line convention (check amount repeated on every line, ×6.0 inflation, $1,150.14M) survives only in pre-Phase-3 `kpi_snapshot` rows (`metric_convention` = NULL)
 * Check-level discounts **$4.61M** (2.41% of gross); item-level discounts (`SUM(item_discount)`) $2.88M; discount rate fell from 22.27% (Jan 2025) to ~6-7% (2026)
 * 643 products · 12 channels (To Go and Drive Thru account for ~63% of transactions)
 
@@ -87,21 +88,21 @@ The Gold tables enable insights that were not visible in the raw 85M-row CSVs. B
 
 ### Channel insights
 
-* **Drive Thru** (17.99M lines, 4.18M orders, $40.3M gross item sales) operates at just 4.23% of lines in discounted checks with **$0 item-level discounts** — the lowest among promoted channels (DoorDash has 0% but is a third-party channel without pricing control) — with a **higher** non-discounted check ($17.11) than discounted ($12.60; descriptive comparison). It doesn't need promotions (H1).
+* **Drive Thru** (17.99M lines, 4.18M orders, $40.3M gross item sales; $56.79M check-level gross, $13.59 avg check) operates at just 4.23% of lines in discounted checks with **$0 item-level discounts** — the lowest among promoted channels (DoorDash has 0% but is a third-party channel without pricing control) — with a **higher** non-discounted check ($17.11) than discounted ($12.60; descriptive comparison). It doesn't need promotions (H1).
 * **Mobile app** has a 50.91% discount rate (check-level promos; $0 item-level discounts) on only 7,486 lines / 1,197 orders and ≈$17.6K gross item sales — the digital strategy needs rethinking (H5).
-* **DoorDash** ($55.4M per-line revenue, 310,917 orders) and **UberEats** ($18.3M per-line) operate at 0% and 0.08% discount respectively — third-party delivery isn't a discount channel, it's a reach channel.
+* **DoorDash** ($7.51M check-level gross, 310,917 orders, $24.14 avg check) and **UberEats** ($2.31M check-level, 87,187 orders, $26.55 avg) operate at 0% and 0.08% discount respectively — third-party delivery isn't a discount channel, it's a reach channel.
 * To Go and Drive Thru together account for ~63% of all transactions.
 
 ### Temporal and operational patterns
 
-* **Happy hour gap (1–3 PM):** revenue dips to 5.73% of daily revenue at 14:00 (the daily minimum) vs 12.1% at 17:00 (dinner peak) — absolute Gold amounts are per-line (inflated ×6), shares are valid — a targeted promo in the 1–3 PM post-lunch window could flatten the curve (H4).
+* **Happy hour gap (1–3 PM):** revenue dips to 5.73% of daily revenue at 14:00 (the daily minimum) vs 12.1% at 17:00 (dinner peak) — shares were always valid; since Phase 3 the absolute Gold amounts are check-level too — a targeted promo in the 1–3 PM post-lunch window could flatten the curve (H4).
 * **Weekend traffic** is lower than weekdays (Saturday is the lowest at 174.5 orders/store/day; Friday 185.9; Sunday 216.3; Thursday 237.8 and Wednesday 237.5 are the highest — weekend −12.7%). Family bundles or weekend combos could even this out (H6).
-* **Monthly trend:** revenue is stable at ~$55–73M/month across the 21-month period (per-line convention; check-level is ~÷6), with December 2025 dip likely seasonal.
+* **Monthly trend:** check-level revenue averages ~$9.1M/month across the 21-month period (the old per-line figure was ~$55–73M/month, ÷6), with December 2025 dip likely seasonal.
 
 ### Pipeline observability
 
 * `taco_bueno_kpi_snapshot` accumulates one row per run with global KPIs — comparing runs with `LAG() OVER (ORDER BY run_ts)` reveals drift in source data (if a KPI jumps, something changed upstream).
-* `taco_bueno_dq_results` provides an auditable trail of all 27 DQ checks per run.
+* `taco_bueno_dq_results` provides an auditable trail of all 30 DQ checks, each stamped with its run's `run_id` — join `dq_results.run_id = kpi_snapshot.run_id` to see a run's checks next to its KPIs.
 
 ### Hypothesis verdicts (H1–H8)
 
@@ -118,10 +119,10 @@ The Gold tables enable insights that were not visible in the raw 85M-row CSVs. B
 
 ## Data quality (DQ)
 
-* **27 automated checks** per run, all logged in `taco_bueno_dq_results` (layer, rule, observed, expected, status).
-* Silver (12): correct types, 0 null dates, 0 duplicates, exact reconciliation raw = unique + dups + outliers.
-* Gold (15): cross reconciliation of every Gold table against Silver totals (transactions, revenue, orders).
-* If a check fails, the orchestrator raises an `assert` and the Job ends in ERROR, visible in the run history.
+* **30 automated checks** per run, all logged in `taco_bueno_dq_results` (layer, rule, observed, expected, status, run_id).
+* Silver (12): correct types, 0 null dates, 0 duplicates, exact reconciliation raw = unique + dups + outliers — with dynamic thresholds since Phase 3 (volume vs historical reference, date range vs today).
+* Gold (18): cross reconciliation of every Gold table against Silver at check level (transactions, revenue_gross, orders) plus structural rules (check-amount consistency, mixed-channel orders, gross−net=discount identity).
+* A WARN (documented anomaly) does not stop the run; a FAIL raises an `assert` and the Job ends in ERROR, visible in the run history.
 
 ## Technical best practices
 
@@ -139,8 +140,8 @@ Every transformation is designed for idempotent re-execution:
 ### Data quality expectations and asserts
 
 The pipeline implements a custom expectations framework inspired by Databricks SDP expectations, adapted for the CTAS batch approach:
-* **27 automated checks** (12 Silver + 15 Gold) with explicit `PASS` / `WARN` / `FAIL` semantics.
-* Each check records: layer, rule name, observed value, expected value, and status — persisted in `taco_bueno_dq_results` for auditability.
+* **30 automated checks** (12 Silver + 18 Gold) with explicit `PASS` / `WARN` / `FAIL` semantics.
+* Each check records: layer, rule name, observed value, expected value, status, and `run_id` — persisted in `taco_bueno_dq_results` for auditability.
 * The orchestrator (`05_Pipeline_Job`) raises Python `assert` statements after both notebooks complete. Any `FAIL` ends the Job in ERROR before the KPI snapshot is written.
 * This pattern gives us DQ enforcement (like SDP `expect` / `expect_or_drop`) while keeping the flexibility of raw SQL CTAS for the transformations.
 
@@ -156,7 +157,7 @@ The pipeline currently runs in **batch mode** (full refresh via CTAS). This is t
 ### Materialized views — why CTAS instead
 
 We considered materialized views (MVs) for the Gold layer but chose `CREATE OR REPLACE TABLE` for these reasons:
-* **Scheduled refresh control:** CTAS runs only when the Job triggers it (weekly / biweekly / monthly). MVs auto-refresh on a schedule managed by the SQL warehouse, which is less predictable and can conflict with our DQ enforcement flow (DQ checks must run after the refresh, not before).
+* **Scheduled refresh control:** CTAS runs only when the Job triggers it (monthly; weekly/biweekly schedules are paused). MVs auto-refresh on a schedule managed by the SQL warehouse, which is less predictable and can conflict with our DQ enforcement flow (DQ checks must run after the refresh, not before).
 * **DQ gating:** Our pattern requires DQ checks to run after the transformation and before the KPI snapshot. With CTAS, the orchestrator controls the exact sequence: transform → check DQ → assert → snapshot. An MV refresh happens asynchronously, breaking this ordering.
 * **Cost predictability:** Full-refresh CTAS on Serverless has a fixed cost per run. MVs refresh based on a separate SQL warehouse, with less transparent cost attribution.
 * **Simplicity:** CTAS is a single SQL statement with no dependency graph to manage. For 6 aggregate tables with no complex joins between them, the MV dependency tracking adds no value.
@@ -189,19 +190,19 @@ Records that fail outlier filters (quantity > 50, menu_price > $50) are written 
 
 ### Running the pipeline
 
-1. **Interactive:** Run the `05_Pipeline_Job` notebook top to bottom. It `%run`s `03_Pipeline_Silver` then `04_Pipeline_Gold`, asserts all Gold tables exist, verifies DQ has no FAILs, and appends a KPI snapshot row with `trigger_cadence = 'manual'`.
-2. **Scheduled:** Trigger any of the three Jobs (Semanal / Quincenal / Mensual). Each Job passes `pipeline_cadence` as a widget parameter to tag the snapshot row.
-3. **Verify DQ:** `SELECT * FROM taco_bueno_dq_results WHERE status <> 'PASS'` (must return 0 rows).
-4. **Compare runs:** `SELECT run_ts, trigger_cadence, * FROM taco_bueno_kpi_snapshot ORDER BY run_ts DESC`.
+1. **Interactive:** Run the `05_Pipeline_Job` notebook top to bottom. It takes the concurrency lock, `%run`s `03_Pipeline_Silver` then `04_Pipeline_Gold`, asserts all Gold tables exist, verifies DQ has no FAILs, and appends a KPI snapshot row with `trigger_cadence = 'manual'` and a unique `run_id` (= lock token).
+2. **Scheduled:** Trigger the Mensual Job (Semanal and Quincenal are paused). The Job passes `pipeline_cadence` as a widget parameter to tag the snapshot row.
+3. **Verify DQ:** `SELECT * FROM taco_bueno_dq_results WHERE status = 'FAIL'` (must return 0 rows; the 2 WARN rows are the documented source anomalies).
+4. **Compare runs:** `SELECT run_ts, trigger_cadence, run_id, * FROM taco_bueno_kpi_snapshot ORDER BY run_ts DESC` — and join `taco_bueno_dq_results` by `run_id` to inspect any run's checks.
 
 ### Failure handling and reruns
 
 * **Task dependencies:** `05_Pipeline_Job` runs `03_Pipeline_Silver` → `04_Pipeline_Gold` sequentially via `%run`. If Silver fails, the `%run` raises an exception and Gold never executes — the Job ends in ERROR.
-* **DQ asserts:** After both notebooks complete, the orchestrator asserts that all 27 DQ checks pass and 6 Gold tables exist. Any `assert` failure ends the Job in ERROR, visible in the run history with the traceback.
+* **DQ asserts:** After both notebooks complete, the orchestrator asserts that no DQ check is in FAIL and 6 Gold tables exist. Any `assert` failure ends the Job in ERROR, visible in the run history with the traceback.
 * **Idempotency (safe reruns):** Silver and Gold tables use `CREATE OR REPLACE TABLE` (full refresh), and `taco_bueno_dq_results` uses `DELETE` + `INSERT` scoped by layer — a rerun never duplicates rows, double-counts revenue, or accumulates stale DQ rows.
 * **KPI snapshot is append-only:** Each run inserts exactly one row (never deletes history). If a run fails before the snapshot step, no partial row is written.
 * **Quarantine table:** Records that fail outlier filters (e.g. qty > 50, price > $50) are not silently dropped — they land in `taco_bueno_silver_quarantine` with the same schema for traceability and audit.
-* **Job retry policy:** Jobs do not currently have a retry policy configured. Transient failures require manual rerun. Persistent failures (e.g. bad source data, DQ violation) require investigation before rerunning — check `taco_bueno_dq_results` for the specific failing check.
+* **Job retry policy:** Serverless Jobs auto-retry failed tasks by default (auto-optimization), and the pipeline is idempotent (CTAS + lock), so transient-failure retries are safe. Deterministic failures (bad source data, DQ FAIL) simply fail again — check `taco_bueno_dq_results` by `run_id` for the specific failing check. All Jobs have a 3600s timeout (job and task).
 
 ## Permissions (workspace `workspace.default`)
 
