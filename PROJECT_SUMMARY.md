@@ -1,5 +1,5 @@
 # Datalithics — Taco Bueno Pricing Analytics
-## Resumen Ejecutivo del Proyecto (Fase 2)
+## Resumen Ejecutivo del Proyecto (Fase 2 → Fase 3)
 
 ---
 
@@ -33,9 +33,9 @@ Taco Bueno es una cadena de restaurantes de comida rápida con 119 tiendas en EE
   │ taco_bueno_silver (65,082,100 filas · CLUSTER BY date)
   │ taco_bueno_silver_quarantine (1,586 outliers trazables)
   └───────────────┘
-         │  Notebook 04_Pipeline_Gold
+         │  Notebook 04_Pipeline_Gold (Fase 3: montos a nivel check/ítem)
          │  • 6 tablas analíticas agregadas
-         │  • 15 DQ checks de reconciliación Silver ↔ Gold
+         │  • 18 DQ checks de reconciliación Silver ↔ Gold
          ▼
   ┌─── GOLD ───┐
   │ taco_bueno_gold_monthly       (21 filas — una por mes)
@@ -49,8 +49,9 @@ Taco Bueno es una cadena de restaurantes de comida rápida con 119 tiendas en EE
          ▼
   Notebook 05_Pipeline_Job (orquestador)
   • Ejecuta 03 → 04 secuencialmente
-  • Verifica 27 DQ checks (asserts)
-  • Guarda KPI snapshot por cada corrida
+  • Guard de concurrencia: lock en taco_bueno_pipeline_lock (TTL 30 min — Fase 3)
+   • Verifica 30 DQ checks (asserts)
+   • Guarda KPI snapshot por cada corrida (columna metric_convention desde Fase 3)
   • 3 Jobs programados: semanal, quincenal, mensual
 ```
 
@@ -91,29 +92,32 @@ La diferencia de **778 filas** son copias duplicadas de registros outlier: falla
 
 ---
 
-## 3. Data Quality (27 checks automatizados)
+## 3. Data Quality (30 checks automatizados)
 
-Cada corrida del pipeline ejecuta 27 validaciones automáticas. Si cualquier check falla, el Job termina en ERROR.
+Cada corrida del pipeline ejecuta 30 validaciones automáticas (12 Silver + 18 Gold). Si un check es FAIL, el Job termina en ERROR; los WARN se documentan y no bloquean.
 
-**Silver (12 checks):**
-- Volumen esperado: 65,082,100 filas (igual que la tabla limpia de Fase 1)
+**Silver (12 checks):** — Fase 3: umbrales dinámicos (antes conteos fijos que fallarían al llegar datos nuevos)
+- Volumen: WARN si difiere de la referencia histórica 65,082,100 (umbral ≥ 60,000,000) — detector de drift de la fuente, no regla permanente
 - 0 duplicados restantes después de DISTINCT
 - 0 fechas nulas
 - 0 registros con quantity fuera de rango (0–50)
 - 0 registros con menu_price > $50
 - 0 transaction_type fuera del dominio (Regular Sale, Discount, Void)
-- Rango de fechas: 2025-01-22 a 2026-09-27
+- Rango de fechas dinámico: MIN(date) ≥ 2025-01-01 y MAX(date) ≤ fecha actual (antes 2025-01-22 a 2026-09-27 hardcodeado)
 - Reconciliación aritmética exacta: raw = únicos Silver + duplicados + outliers
 
-**Gold (15 checks):**
-- Reconciliación de transactions, revenue y orders entre cada tabla Gold y la Silver
+**Gold (18 checks):** — Fase 3: reconciliación a nivel check (montos contados UNA vez por orden, clave store+date+check)
+- Reconciliación de transactions, revenue_gross y orders (13,780,225) entre cada tabla Gold y la Silver
 - Todas las tablas Gold existen y tienen filas
-- Los totales de Silver = suma de los totales de Gold
+- Los totales de Silver a nivel check = suma de los totales de Gold
+- `montos_check_consistentes` (WARN): 71 checks de 13.78M órdenes (0.0005%) tienen montos que varían entre líneas — anomalía de fuente; las tablas usan MAX() determinista
+- `checks_canal_mixo` (WARN): 58 checks abarcan 2+ canales — gold_channel los atribuye a su canal dominante (más líneas), contando la orden UNA vez
+- `identidad_gross_net_descuento`: Σ(revenue_gross − revenue_net) == Σ(discount_amount_check)
 
-**Advertencias de auditoría (2026-10-28):**
-- Verificado contra las tablas: las 27 filas de `taco_bueno_dq_results` están presentes y en PASS, con timestamps de la última corrida completa exitosa; la reconciliación Silver↔Gold cuadra exactamente en transacciones y dentro de la tolerancia (±$5) en revenue.
-- El check `volumen_silver` exige exactamente 65,082,100 filas y el notebook 03 lo respalda con un `assert` duro: si la fuente recibe CSVs nuevos, el pipeline **fallará por diseño** en vez de procesarlos. Es un detector de cambios en la fuente, **no una regla permanente** — actualizar la expectativa cuando cambie el volumen de datos.
-- En el KPI snapshot, la columna `dq_fail` cuenta `status <> 'PASS'` (incluye WARN); los asserts reales solo fallan con FAIL.
+**Advertencias de auditoría (2026-10-28, actualizadas tras el run de Fase 3):**
+- Verificado contra las tablas tras el run completo de Fase 3 (2026-10-28): las 30 filas de `taco_bueno_dq_results` están presentes (28 PASS, 2 WARN, 0 FAIL); la reconciliación Silver↔Gold a nivel check cuadra exactamente en órdenes (13,780,225) y revenue ($191,662,565.92) en monthly, channel, hourly, dayofweek y promo.
+- El check `volumen_silver` exigía exactamente 65,082,100 filas con un `assert` duro (el pipeline fallaría por diseño al llegar CSVs nuevos) → **resuelto en Fase 3**: ahora es un WARN contra la referencia histórica — un CSV nuevo imprime aviso de drift sin bloquear.
+- La columna `dq_fail` del KPI snapshot contaba `status <> 'PASS'` (incluía WARN) → **resuelto en Fase 3**: ahora cuenta solo status = FAIL.
 
 **Gobernanza:**
 - `taco_bueno_dq_results` — bitácora central con layer, regla, valor observado, esperado y status (PASS/WARN/FAIL)
@@ -128,7 +132,8 @@ Cada corrida del pipeline ejecuta 27 validaciones automáticas. Si cualquier che
 |---|---|---|
 | **Liquid clustering** | `CLUSTER BY (date)` en Silver | Acelera queries temporales (agregados mensuales, diarios). Adaptativo, sin particionamiento manual |
 | **Idempotencia** | `CREATE OR REPLACE TABLE` en Silver y Gold | Reruns seguros: nunca duplica filas ni double-counta revenue |
-| **DQ expectations + asserts** | 27 checks + Python asserts en 05_Pipeline_Job | Si un check falla, el Job termina en ERROR antes de escribir el KPI snapshot |
+| **Lock de concurrencia** (Fase 3) | `taco_bueno_pipeline_lock` en 05_Pipeline_Job | Impide que dos ejecuciones (Jobs o interactivas) escriban las mismas tablas a la vez; locks huérfanos expiran a los 30 min |
+| **DQ expectations + asserts** | 30 checks + Python asserts en 05_Pipeline_Job | Si un check es FAIL, el Job termina en ERROR antes de escribir el KPI snapshot; los WARN se documentan sin bloquear |
 | **Cuarentena** | `taco_bueno_silver_quarantine` | Outliers no se eliminan silenciosamente — quedan trazables para auditoría |
 | **ANSI mode off** | `spark.sql.ansi.enabled = false` | CAST devuelve NULL en valores inválidos (no crashea el pipeline); los capturan los DQ checks |
 | **Streaming (considerado)** | No implementado hoy | El fuente es estático (597 CSVs). Si fuera streaming, migrar a `CREATE STREAMING TABLE` + Auto Loader |
@@ -151,10 +156,12 @@ Cada corrida del pipeline ejecuta 27 validaciones automáticas. Si cualquier che
 - KPI snapshot es append-only (una fila por corrida, nunca borra historial)
 - Si la corrida falla antes del snapshot, no se escribe fila parcial (verificado: la corrida fallida del 28-oct no dejó fila)
 
-**Hallazgos de auditoría sobre los Jobs (2026-10-28):**
-- La corrida periódica del Job **Semanal falló** (RUN_EXECUTION_ERROR, 01:29–01:36 UTC) antes de llegar a la capa Gold: no hay CTAS de Gold ni fila en el KPI snapshot en ese periodo. La última corrida completa exitosa fue la de 00:18–00:23 UTC. **No hay notificaciones configuradas** (email/webhook), así que el fallo pasó desapercibido — ver Roadmap.
-- Se observaron **ejecuciones solapadas** del pipeline sobre las mismas tablas (dos CTAS de Silver en la misma ventana a las 00:19/00:21, y de nuevo a las 01:32/01:34 durante la corrida fallida). `max_concurrent_runs=1` solo aplica por Job: nada impide que dos Jobs — o un Job y una corrida interactiva — escriban la misma tabla a la vez, con riesgo de conflicto de escritura concurrente en Delta.
-- Los **3 Jobs son redundantes entre sí**: ejecutan exactamente el mismo pipeline completo (~5 min, full recompute) sobre una fuente estática (597 CSVs ya cargados). Se crearon como prueba de cadencias; para producción basta mantener uno y pausar los otros dos.
+**Hallazgos de auditoría sobre los Jobs (2026-10-28) y su resolución en Fase 3:**
+- La corrida periódica del Job **Semanal falló** (RUN_EXECUTION_ERROR, 01:29–01:36 UTC) antes de llegar a la capa Gold: no hay CTAS de Gold ni fila en el KPI snapshot en ese periodo. **Causa raíz encontrada y corregida en Fase 3**: un SyntaxError en 03_Pipeline_Silver (el assignment de `today_str` estaba dentro de una lista). **No hay notificaciones configuradas** (email/webhook) — ver Roadmap.
+- Se observaron **ejecuciones solapadas** del pipeline sobre las mismas tablas (dos CTAS de Silver en la misma ventana a las 00:19/00:21, y de nuevo a las 01:32/01:34 durante la corrida fallida); `max_concurrent_runs=1` solo aplica por Job. **Resuelto en Fase 3**: el guard de concurrencia (`taco_bueno_pipeline_lock`, TTL 30 min) bloquea una segunda ejecución mientras otra está en curso.
+- Los **3 Jobs son redundantes entre sí**: ejecutan exactamente el mismo pipeline completo (~5 min, full recompute) sobre una fuente estática (597 CSVs ya cargados). Se crearon como prueba de cadencias; para producción basta mantener uno y pausar los otros dos (ver Roadmap).
+
+**Run de validación de Fase 3 (2026-10-28, interactivo, cadencia `manual`):** pipeline completo 03→04→asserts→snapshot en ~12 min (03:02–03:14 UTC). 30 checks DQ: 28 PASS, 2 WARN (documentadas), 0 FAIL. Gold republicada a nivel check; snapshot registrado con `metric_convention='check_level'`: 13,780,225 órdenes, revenue_gross $191.66M, descuento $4.61M (2.41%), ticket $13.91. Lock liberado correctamente.
 
 ---
 
@@ -169,6 +176,7 @@ El notebook `06_Analisis_Hipotesis` valida 8 hipótesis del equipo de pricing us
 **Evidencia:**
 - 17,999,093 líneas / 4,178,684 órdenes; ventas brutas a nivel ítem $40.3M (el $304.5M reportado usa la convención por línea, inflada ×6 — ver sección 8)
 - Tasa de descuento: **4.23%** de líneas en checks con descuento (la más baja entre canales propios) y **$0 de `item_discount`** en todo el canal
+- Fase 3 (`gold_channel`, atribución por canal dominante): revenue_gross **$56.79M**, check promedio **$13.59**, 4.66% de órdenes con descuento, descuento a nivel check $631,967
 - Check bruto promedio: sin descuento $17.11 vs con descuento $12.60 (gap +$4.51). Nota: son montos brutos por check; comparación descriptiva — los checks con descuento son más pequeños, no prueba que el descuento los reduzca (sin grupo de control)
 - Nota: DoorDash tiene 0% de descuento, pero es un canal de terceros sin control de pricing
 
@@ -225,6 +233,7 @@ El notebook `06_Analisis_Hipotesis` valida 8 hipótesis del equipo de pricing us
 
 **Evidencia:**
 - Mobile: 7,486 líneas / **1,197 órdenes**, ventas brutas a nivel ítem ≈ **$17,600**; **50.91% de líneas en checks con descuento y $0 de item_discount** (los descuentos son promos a nivel check)
+- Fase 3 (`gold_channel`): revenue_gross $21,400, descuento a nivel check $3,071, **53.88% de las órdenes con descuento**
 - DoorDash: 2,001,300 líneas / 310,917 órdenes, **0% de descuento**
 - UberEats: 605,207 líneas / 87,187 órdenes, **0.08% de descuento**
 - La app propia concentra más descuento que el resto digital con volumen marginal (el "$178,722 revenue" es la convención por línea)
@@ -318,10 +327,10 @@ Sábado es el día más bajo (174.5 órdenes/tienda/día vs 237.5–237.8 de mi�
 | Transacciones (no-Void, líneas POS) | 64,862,789 |
 | Órdenes reales | **13,780,225** (store+date+check). Nota: 13,775,387 (suma mensual) y 13,728,036 (distinct global) usan store+check y subestiman ~52,189 órdenes porque `check_number` se reutiliza entre fechas dentro de una tienda |
 | Tiendas | 119 (115 activas máx por mes) |
-| Revenue (convención por línea, tablas Gold actuales) | $1,150.14M — **sobreestimado ×6.0**: `total` es el monto del check repetido en cada línea |
+| Revenue (tablas Gold Fase 3, a nivel check) | **$191.66M** (`revenue_gross` = MAX(total) una vez por orden). Las corridas de Fase 2 en el KPI snapshot conservan $1,150.14M con `metric_convention` NULL (convención por línea, sobreestimado ×6.0) |
 | Revenue bruto real (nivel check, pre-descuento, sin impuesto) | **$191.66M** |
 | Revenue neto tras descuentos de check | ~$187.05M |
-| Ticket promedio real (check bruto por orden) | **$13.91** ($17.73 era el promedio por línea del monto del check) |
+| Ticket promedio real (check bruto por orden) | **$13.91** — `avg_order_value` actual de las tablas Gold (Fase 3); $17.73 era el promedio por línea de Fase 2 |
 | Descuento real (nivel check) | **$4.61M** = 2.41% del bruto (el $24.14M / 2.10% es la suma por línea, ×5.2) |
 | Descuento a nivel ítem (`SUM(item_discount)`) | $2.88M |
 | Tasa de descuento (ene 2025) | 22.27% de líneas en checks descontados |
@@ -332,26 +341,26 @@ Sábado es el día más bajo (174.5 órdenes/tienda/día vs 237.5–237.8 de mi�
 | Filas Silver | 65,082,100 (después de dedup + filtros) |
 | Filas Void en Silver | 219,311 |
 | Outliers en cuarentena | 1,586 (+778 copias duplicadas en raw) |
-| DQ checks por corrida | 27 (12 Silver + 15 Gold) |
-| Corridas registradas | 9 (historial en taco_bueno_kpi_snapshot) |
+| DQ checks por corrida | 30 (12 Silver + 18 Gold) |
+| Corridas registradas | 10 (la del 2026-10-28T03:13Z, primera con `metric_convention='check_level'`, corresponde al run de validación de Fase 3) |
 
 ### Definiciones de métricas (fórmula y unidad de análisis — auditoría 2026-10-28)
 
-**Hallazgo central:** en la Silver, `total`, `total_discount`, `tax` y `order_voided` son montos **a nivel check repetidos en cada línea** (verificado: 0 de 21,638 checks multi-línea de un día muestra presentan `total` distinto entre líneas; ej.: un check con 3 ítems de $4.29/$2.39/$4.49 lleva `total`=$11.17 en las tres líneas, igual a la suma de los ítems). `menu_price`, `quantity` e `item_discount` sí son a nivel ítem. Por eso, toda `SUM(total)` o `SUM(total_discount)` sobre filas multiplica el monto del check por su número de líneas (~4.7 líneas/orden).
+**Hallazgo central:** en la Silver, `total`, `total_discount`, `tax` y `order_voided` son montos **a nivel check repetidos en cada línea** (verificado: 0 de 21,638 checks multi-línea de un día muestra presentan `total` distinto entre líneas; ej.: un check con 3 ítems de $4.29/$2.39/$4.49 lleva `total`=$11.17 en las tres líneas, igual a la suma de los ítems). `menu_price`, `quantity` e `item_discount` sí son a nivel ítem. Por eso, toda `SUM(total)` o `SUM(total_discount)` sobre filas multiplica el monto del check por su número de líneas (~4.7 líneas/orden). **Fase 3 (2026-10-28) corrigió las tablas Gold** para contar los montos una vez por orden (clave store+date+check); el KPI snapshot distingue las corridas nuevas (`metric_convention='check_level'`) de las históricas de Fase 2 (NULL, convención por línea).
 
-| Métrica | Fórmula actual (Gold) | Unidad | Problema / corrección |
+| Métrica | Fórmula Gold Fase 3 (implementada) | Unidad | Corrección aplicada (Fase 2 → Fase 3) |
 |---|---|---|---|
-| `transactions` | COUNT(*) filas no-Void | línea POS | OK como "líneas"; no son órdenes |
-| `orders` | COUNT(DISTINCT store_id || '-' || check_number) | orden | Subestima 52,189 órdenes: incluir `date` en la clave |
-| `revenue` | SUM(total) | $ | Inflado ×6.0. Correcto: una fila por check → **$191.66M brutos** |
-| `discount_amount` | SUM(total_discount) | $ | Inflado ×5.2. Correcto: **$4.61M** por check; a nivel ítem: $2.88M |
-| `discount_rate_pct` | % de líneas con total_discount > 0 | % líneas | Válida como "líneas dentro de checks descontados"; a nivel orden: 8.79% |
-| `avg_ticket` | AVG(total); en KPI: revenue/transactions | $ por línea | Es el check bruto promediado por línea. Real por orden: **$13.91** |
-| `avg_order_value` | revenue / orders | $ por orden | Inflado (~$83) por el revenue por línea; real ≈ $13.91 |
-| `avg_orders_per_store_day` | SUM(orders) / store-days (dayofweek) | órdenes/tienda/día | Correcto (174.5 sáb … 237.8 jue) |
-| `orders_per_store` (H3) | orders / active_stores por mes | órdenes/tienda/**mes** | Antes etiquetado "por día" — corregido |
-| Revenue por hora | SUM(total) por HOUR(begin_time) | $ por hora | Absolutos inflados ×6; participaciones (%) válidas |
-| `discount_per_unit` (producto) | SUM(total_discount) / SUM(quantity) | $/unidad | Descuento de check sobre unidades del ítem; a nivel ítem: SUM(item_discount)/units |
+| `transactions` | COUNT(*) filas no-Void | línea POS | Sin cambios: son líneas, no órdenes |
+| `orders` | COUNT(*) a nivel check (clave store+**date**+check) | orden | ✅ Fase 3: 13,780,225 exactas en todas las tablas (antes subestimaba 52,189 con store+check) |
+| `revenue_gross` / `revenue_net` | MAX(total) una vez por orden / gross − descuento del check | $ | ✅ Fase 3: $191.66M / $187.05M (antes SUM por línea inflaba ×6.0) |
+| `discount_amount_check` / `discount_amount_item` | MAX(total_discount) por orden / SUM(item_discount) | $ | ✅ Fase 3: $4.61M / $2.88M (antes ×5.2) |
+| `pct_orders_with_discount` / `pct_lines_in_discounted_check` | % órdenes con descuento / % líneas en checks descontados | % | ✅ Fase 3: ambas tasas (8.79% de órdenes con descuento en el periodo) |
+| `avg_order_value` | revenue_gross / orders | $ por orden | ✅ Fase 3: $13.91 (el `avg_ticket` $17.73 de Fase 2 era por línea) |
+| `avg_orders_per_store_day` | SUM(orders) / store-days (dayofweek) | órdenes/tienda/día | Correcto sin cambios (174.5 sáb … 237.8 jue) |
+| `orders_per_store` (H3) | orders / active_stores por mes | órdenes/tienda/**mes** | Etiqueta corregida en auditoría (antes "por día"); equivale a 154–223/día |
+| Revenue por hora | MAX(total) por orden, HOUR(MAX(begin_time)) | $ por hora | ✅ Fase 3: montos a nivel check; las participaciones (%) ya eran válidas |
+| Métricas de producto | `gross_item_sales` = Σ(menu_price×qty); `item_discount_amount` = Σ(item_discount) | $ ítem | ✅ Fase 3: nivel ítem; el descuento de check ya NO se atribuye a productos |
+| `gold_channel` (canal dominante) | Check multicanal (58 casos) atribuido al canal con más líneas | canal | ✅ Fase 3: la orden cuenta UNA vez y la tabla reconcilia con gold_monthly |
 
 ---
 
@@ -386,23 +395,24 @@ Datalithics - Taco Bueno Challenge/
 | `taco_bueno_gold_hourly` | Gold | 24 | Métricas por hora del día |
 | `taco_bueno_gold_dayofweek` | Gold | 7 | Métricas por día de la semana |
 | `taco_bueno_gold_promo_effectiveness` | Gold | — | Efectividad producto × canal |
-| `taco_bueno_dq_results` | Governance | — | Bitácora de 27 DQ checks |
-| `taco_bueno_kpi_snapshot` | Governance | — | Historial append-only de corridas |
+| `taco_bueno_dq_results` | Governance | 30 | Bitácora de DQ checks (12 Silver + 18 Gold) |
+| `taco_bueno_kpi_snapshot` | Governance | — | Historial append-only de corridas (columna `metric_convention` desde Fase 3) |
+| `taco_bueno_pipeline_lock` | Governance | — | Lock de concurrencia de Fase 3 (TTL 30 min) |
 
 ---
 
 ## 10. Roadmap
 
 - [x] Auditoría final de métricas y reconciliación de filas (2026-10-28) — ver secciones 2 y 8
-- [ ] **Corregir las tablas Gold** para usar montos a nivel check/ítem: revenue (una fila por check), discount_amount (SUM(total_discount) por check o SUM(item_discount) por línea) y orders con clave store+date+check
+- [x] **Corregir las tablas Gold a nivel check/ítem** (Fase 3, 2026-10-28): `revenue_gross`/`revenue_net` con MAX(total) una vez por orden, `discount_amount_check`/`_item`, orders con clave store+date+check (13,780,225), `gold_channel` con canal dominante — verificado con run completo (30 checks, 0 FAIL) e integrado al notebook 06
+- [x] Investigar la corrida fallida del Job Semanal (run 443911298462218): causa raíz = SyntaxError en 03 (`today_str` asignado dentro de una lista); corregido en Fase 3. Además se añadió el lock de concurrencia contra escrituras solapadas
 - [ ] Notificaciones email/webhook cuando un Job falle (la corrida semanal del 28-oct falló y nadie fue alertado)
-- [ ] Investigar la corrida fallida del Job Semanal (run 443911298462218) en los logs de la UI de Jobs — consistente con escrituras concurrentes sobre Silver
-- [ ] Consolidar la orquestación en UN Job (pausar quincenal y mensual) y evitar corridas interactivas simultáneas con los Jobs
+- [ ] Consolidar la orquestación en UN Job (pausar quincenal y mensual); el lock ya evita escrituras simultáneas, pero la redundancia sigue gastando compute
 - [ ] Procesamiento incremental en Silver (vs. full recompute)
 - [ ] Dashboard Lakeview sobre las tablas Gold
-- [ ] Re-análisis de H8 con descuentos a nivel ítem (atribución correcta)
+- [x] Re-análisis de H8 con descuentos a nivel ítem (atribución correcta) — hecho en la auditoría (≈$80K a nivel ítem, ver H8) y re-evaluado en el notebook 06 (Fase 3)
 - [ ] Experimentos A/B para validar hipótesis causales (H3, H6, H7)
 
 ---
 
-*Fase 2 — Datalithics (Tec de Monterrey). Generado por el pipeline en Databricks.*
+*Fase 2 → Fase 3 — Datalithics (Tec de Monterrey). Generado por el pipeline en Databricks.*
