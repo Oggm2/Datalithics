@@ -393,7 +393,8 @@ Lo encontrado en esta auditoría se corrigió después en las Fases 3 y 3.1 (det
 - ✅ **Corrida fallida del Job Semanal:** causa raíz corregida (SyntaxError en 03) + lock de concurrencia (`taco_bueno_pipeline_lock`, TTL 30 min).
 - ✅ **Orquestación consolidada (2026-11-04):** solo Mensual activo (timeout 3600s en Job y tarea); Semanal y Quincenal pausados; serverless reintenta fallos transitorios por defecto.
 - ✅ **Fase 3.1 — run_id (2026-11-04):** `dq_results`, `kpi_snapshot` y `pipeline_lock` comparten el lock_token como ID de ejecución, resuelto por dato (el lock activo) porque las variables no cruzan el %run.
-- ⬜ **Pendiente:** notificaciones email/webhook (faltan destinatarios), Silver incremental, dashboard Lakeview, experimentos A/B.
+- ✅ **Fase 4 — Silver incremental (2026-11-05):** `modo_ingesta` full/incremental (viaje por dato en el lock), tracking `taco_bueno_ingested_files` (597 archivos sembrados), appends idempotentes anti-join null-safe; equivalencia con full validada (EXCEPT 0/0 en sandbox; reproceso sin duplicados en producción); Gold sigue full CTAS (agregaciones globales); corrida orquestada incremental 2.5 min con 30 checks (28 PASS / 2 WARN / 0 FAIL).
+- ⬜ **Pendiente:** notificaciones email/webhook (faltan destinatarios), dashboard Lakeview, experimentos A/B.
 
 ---
 

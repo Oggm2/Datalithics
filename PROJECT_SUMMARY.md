@@ -28,6 +28,7 @@ Taco Bueno es una cadena de restaurantes de comida rápida con 119 tiendas en EE
          │  • Filtros de outliers (quantity > 50, menu_price > $50)
          │  • Cuarentena de registros inválidos (1,586 filas)
          │  • 12 DQ checks (validación automática)
+         │  • Modo incremental (Fase 4): CSVs nuevos del Volume, anti-join null-safe
          ▼
   ┌─── SILVER ───┐
   │ taco_bueno_silver (65,082,100 filas · CLUSTER BY date)
@@ -123,6 +124,7 @@ Cada corrida del pipeline ejecuta 30 validaciones automáticas (12 Silver + 18 G
 **Gobernanza:**
 - `taco_bueno_dq_results` — bitácora central con layer, regla, valor observado, esperado, status (PASS/WARN/FAIL) y run_id de la corrida (Fase 3.1)
 - `taco_bueno_kpi_snapshot` — historial append-only de cada corrida con KPIs globales y run_id (= lock_token)
+- `taco_bueno_ingested_files` — tracking de CSVs del Volume (Fase 4): status, rows_raw y run_id por archivo; detecta nuevos (nombre sin SUCCESS) y cambiados (mismo nombre, distinto tamaño)
 - `taco_bueno_silver_quarantine` — registros excluidos con la misma schema (no se eliminan silenciosamente)
 
 ---
@@ -165,6 +167,8 @@ Cada corrida del pipeline ejecuta 30 validaciones automáticas (12 Silver + 18 G
 **Run de validación de Fase 3 (2026-10-28, interactivo, cadencia `manual`):** pipeline completo 03→04→asserts→snapshot en ~12 min (03:02–03:14 UTC). 30 checks DQ: 28 PASS, 2 WARN (documentadas), 0 FAIL. Gold republicada a nivel check; snapshot registrado con `metric_convention='check_level'`: 13,780,225 órdenes, revenue_gross $191.66M, descuento $4.61M (2.41%), ticket $13.91. Lock liberado correctamente.
 
 **Fase 3.1 (2026-11-04): trazabilidad con `run_id`.** `dq_results`, `kpi_snapshot` y `pipeline_lock` comparten el lock_token como ID de ejecución — cada check DQ queda unido a su corrida y su snapshot. El ID se resuelve **por dato** (el lock activo en la tabla), no por variables: el contexto de 05 NO se propaga a los notebooks %run-eados en este runtime (verificado). Validado con corrida completa: 30 checks (28 PASS, 2 WARN, 0 FAIL) unidos al run c18d75dc…. Además se consolidó la orquestación: solo el Job Mensual queda activo (timeout 3600s en Job y tarea); Semanal y Quincenal pausados; serverless reintenta fallos transitorios por defecto. Pendiente: notificaciones email (faltan destinatarios).
+
+**Fase 4 (2026-11-05): Silver incremental.** `modo_ingesta` = full | incremental | auto (default del Job Mensual: incremental; sin archivos nuevos es un no-op barato). El modo viaja por el lock (col `modo_ingesta`), igual que run_id. Tracking en `taco_bueno_ingested_files` (597 archivos sembrados como SUCCESS — raw_data == Volume verificado: 85,273,331 filas en ambos). Appends idempotentes con anti-join null-safe (`<=>`) en raw/silver/cuarentena: equivalencia exacta con DISTINCT global (validada en sandbox: EXCEPT 0/0) y reproceso de batch sin duplicados (validado en producción: reproceso de un archivo ya ingerido → +0 filas en las tres capas). Archivos cambiados (mismo nombre, distinto tamaño) abortan el incremental pidiendo full refresh — las filas no registran su archivo de origen. Gold sigue full CTAS (agregaciones globales). Corrida orquestada incremental: 2.5 min, 30 checks (28 PASS, 2 WARN, 0 FAIL), run_id unificado lock/DQ/snapshot. Modo full verificado operativo tras el cambio (65,082,100 / 1,586).
 
 ---
 
@@ -400,7 +404,8 @@ Datalithics - Taco Bueno Challenge/
 | `taco_bueno_gold_promo_effectiveness` | Gold | — | Efectividad producto × canal |
 | `taco_bueno_dq_results` | Governance | 30 | Bitácora de DQ checks (12 Silver + 18 Gold) con run_id por corrida |
 | `taco_bueno_kpi_snapshot` | Governance | — | Historial append-only de corridas (columnas `metric_convention` y `run_id`) |
-| `taco_bueno_pipeline_lock` | Governance | — | Lock de concurrencia de Fase 3 (TTL 30 min) |
+| `taco_bueno_pipeline_lock` | Governance | — | Lock de concurrencia de Fase 3 (TTL 30 min; col `modo_ingesta` desde Fase 4) |
+| `taco_bueno_ingested_files` | Governance | 597 | Tracking de CSVs ingeridos (Fase 4): status/rows_raw/run_id por archivo |
 
 ---
 
@@ -412,7 +417,7 @@ Datalithics - Taco Bueno Challenge/
 - [x] **run_id en la bitácora DQ** (Fase 3.1, 2026-11-04): dq_results, kpi_snapshot y pipeline_lock unidos por el lock_token; resuelto por dato (lock activo) porque las variables no cruzan el %run
 - [x] Consolidar la orquestación en UN Job (2026-11-04): Mensual activo; Semanal y Quincenal pausados, con timeout 3600s en los tres (Job y tarea)
 - [ ] Notificaciones email/webhook cuando un Job falle (la corrida semanal del 28-oct falló y nadie fue alertado)
-- [ ] Procesamiento incremental en Silver (vs. full recompute)
+- [x] **Procesamiento incremental en Silver** (Fase 4, 2026-11-05): `modo_ingesta` full/incremental/auto vía lock; tracking `taco_bueno_ingested_files` (597 seed); appends idempotentes anti-join null-safe — equivalencia con DISTINCT global validada (EXCEPT 0/0), reproceso sin duplicados verificado en producción; Gold full CTAS (agregaciones globales); sin archivos nuevos es no-op (corrida orquestada: 2.5 min)
 - [ ] Dashboard Lakeview sobre las tablas Gold
 - [x] Re-análisis de H8 con descuentos a nivel ítem (atribución correcta) — hecho en la auditoría (≈$80K a nivel ítem, ver H8) y re-evaluado en el notebook 06 (Fase 3)
 - [ ] Experimentos A/B para validar hipótesis causales (H3, H6, H7)

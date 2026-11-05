@@ -38,7 +38,8 @@ Analysis of promotions and discounts across ~65M Taco Bueno POS transactions (Ja
  Governance and observability:
   • taco_bueno_dq_results    — central DQ log (12 silver + 18 gold; run_id per row)
   • taco_bueno_kpi_snapshot   — append-only run history (KPIs + cadence + run_id)
-  • taco_bueno_pipeline_lock  — concurrency lock, TTL 30 min (run_id = lock_token)
+  • taco_bueno_pipeline_lock  — concurrency lock, TTL 30 min (run_id = lock_token, modo_ingesta)
+  • taco_bueno_ingested_files — CSV ingestion tracking (Phase 4: new/changed files)
   • 05_Pipeline_Job            — orchestrator; active Job: Mensual (Semanal/Quincenal paused)
 ```
 
@@ -50,7 +51,7 @@ Analysis of promotions and discounts across ~65M Taco Bueno POS transactions (Ja
 | --- | --- |
 | `01_Limpieza_Datos` | Phase 1: cleaning rules and type definitions (source of `taco_bueno_clean_data`) |
 | `02_EDA` | Business EDA. Sections 1–7 on the cleaned table; **section 8** on the Gold tables |
-| `03_Pipeline_Silver` | Production pipeline Bronze → Silver (dedup, casts, quarantine, 12 DQ checks with dynamic thresholds) |
+| `03_Pipeline_Silver` | Production pipeline Bronze → Silver (dedup, casts, quarantine, 12 DQ checks with dynamic thresholds; **incremental ingestion** of new Volume CSVs — Phase 4) |
 | `04_Pipeline_Gold` | Production pipeline Silver → Gold (6 tables + 18 reconciliation DQ checks; check-level metrics) |
 | `05_Pipeline_Job` | Orchestrator: concurrency lock → `%run` 03 → 04, final validation (asserts) and KPI snapshot (with run_id) |
 | `06_Analisis_Hipotesis` | Hypothesis exploration H1–H8 on Gold (read-only; not part of the pipeline) |
@@ -65,7 +66,7 @@ Three Jobs exist with the same `05_Pipeline_Job` orchestrator (the `pipeline_cad
 | Taco Bueno Pricing Pipeline - Semanal (Weekly) | every 1 week | `semanal` | paused |
 | Taco Bueno Pricing Pipeline - Quincenal (Biweekly) | every 2 weeks | `quincenal` | paused |
 
-Each run appends one row to `taco_bueno_kpi_snapshot` with its `trigger_cadence` (or `manual` when run interactively) and a `run_id` — the concurrency lock's token, also stamped on every DQ row, so `dq_results`, the snapshot and the lock share the same execution ID. The pipeline is **idempotent**: a rerun never duplicates rows or double-counts revenue.
+Each run appends one row to `taco_bueno_kpi_snapshot` with its `trigger_cadence` (or `manual` when run interactively) and a `run_id` — the concurrency lock's token, also stamped on every DQ row, so `dq_results`, the snapshot and the lock share the same execution ID. The pipeline is **idempotent**: a rerun never duplicates rows or double-counts revenue. Runs default to **incremental ingestion** (`modo_ingesta` parameter: `incremental` | `full`): only CSVs that are new in the Volume are processed (tracked in `taco_bueno_ingested_files`), so a run with no new files is a cheap no-op for Silver; the Gold layer is always fully recomputed (its aggregations are global).
 
 ## Key dataset figures (non-Void base)
 
@@ -147,9 +148,9 @@ The pipeline implements a custom expectations framework inspired by Databricks S
 
 ### Streaming considerations
 
-The pipeline currently runs in **batch mode** (full refresh via CTAS). This is the right choice today because:
+The pipeline runs in **batch mode**. Since Phase 4, Silver supports **incremental batch ingestion**: new CSVs in the Volume are detected by name + size (tracked in `taco_bueno_ingested_files`), appended to raw/silver/quarantine with null-safe anti-joins (no duplicates, idempotent reprocessing of failed batches), and a file that changes size after being processed aborts the incremental run with an instruction to reprocess in full mode. Gold stays a full CTAS recompute because 3 of its 6 tables are global aggregations. Batch remains the right choice today because:
 * The source is a static CSV volume (597 files) that is not continuously ingested — there is no real-time stream to subscribe to.
-* The 85M-row dataset recomputes in minutes on Serverless, making full refresh more reliable than maintaining incremental state.
+* The 85M-row dataset recomputes in minutes on Serverless; incremental state (tracking table + anti-joins) exists only for the heavy Silver layer.
 * The Gold tables are aggregates that are simpler to recompute from scratch than to incrementally maintain (no merge/upsert complexity).
 
 **Future evolution to streaming:** When the source becomes a real-time stream (e.g. POS events via Kafka or Delta Change Data Feed), the Silver layer can migrate to a streaming table with `CREATE STREAMING TABLE` and Auto Loader. The Gold layer would use `APPLY CHANGES INTO` or incremental MERGE. The DQ expectations would map directly to SDP `expect` / `expect_or_drop` / `expect_or_fail` clauses. The architecture is designed to accommodate this transition without changing the Gold table schemas or downstream consumers.
@@ -191,7 +192,7 @@ Records that fail outlier filters (quantity > 50, menu_price > $50) are written 
 ### Running the pipeline
 
 1. **Interactive:** Run the `05_Pipeline_Job` notebook top to bottom. It takes the concurrency lock, `%run`s `03_Pipeline_Silver` then `04_Pipeline_Gold`, asserts all Gold tables exist, verifies DQ has no FAILs, and appends a KPI snapshot row with `trigger_cadence = 'manual'` and a unique `run_id` (= lock token).
-2. **Scheduled:** Trigger the Mensual Job (Semanal and Quincenal are paused). The Job passes `pipeline_cadence` as a widget parameter to tag the snapshot row.
+2. **Scheduled:** Trigger the Mensual Job (Semanal and Quincenal are paused). The Job passes `pipeline_cadence` (snapshot tag) and `modo_ingesta` (`incremental` by default; `full` rebuilds Silver from scratch) as widget parameters.
 3. **Verify DQ:** `SELECT * FROM taco_bueno_dq_results WHERE status = 'FAIL'` (must return 0 rows; the 2 WARN rows are the documented source anomalies).
 4. **Compare runs:** `SELECT run_ts, trigger_cadence, run_id, * FROM taco_bueno_kpi_snapshot ORDER BY run_ts DESC` — and join `taco_bueno_dq_results` by `run_id` to inspect any run's checks.
 
@@ -202,6 +203,7 @@ Records that fail outlier filters (quantity > 50, menu_price > $50) are written 
 * **Idempotency (safe reruns):** Silver and Gold tables use `CREATE OR REPLACE TABLE` (full refresh), and `taco_bueno_dq_results` uses `DELETE` + `INSERT` scoped by layer — a rerun never duplicates rows, double-counts revenue, or accumulates stale DQ rows.
 * **KPI snapshot is append-only:** Each run inserts exactly one row (never deletes history). If a run fails before the snapshot step, no partial row is written.
 * **Quarantine table:** Records that fail outlier filters (e.g. qty > 50, price > $50) are not silently dropped — they land in `taco_bueno_silver_quarantine` with the same schema for traceability and audit.
+* **Incremental ingestion (Phase 4):** new CSVs are processed with idempotent appends — a failed batch is retried on the next run without duplicating rows (null-safe anti-join on all columns). A file that changes size after being processed (same name) is detected as CHANGED: the run aborts with an instruction to reprocess in full mode, because rows do not record their source file.
 * **Job retry policy:** Serverless Jobs auto-retry failed tasks by default (auto-optimization), and the pipeline is idempotent (CTAS + lock), so transient-failure retries are safe. Deterministic failures (bad source data, DQ FAIL) simply fail again — check `taco_bueno_dq_results` by `run_id` for the specific failing check. All Jobs have a 3600s timeout (job and task).
 
 ## Permissions (workspace `workspace.default`)
