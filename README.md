@@ -89,8 +89,8 @@ The Gold tables enable insights that were not visible in the raw 85M-row CSVs. B
 
 ### Channel insights
 
-* **Drive Thru** (17.99M lines, 4.18M orders, $40.3M gross item sales; $56.79M check-level gross, $13.59 avg check) operates at just 4.23% of lines in discounted checks with **$0 item-level discounts** — the lowest among promoted channels (DoorDash has 0% but is a third-party channel without pricing control) — with a **higher** non-discounted check ($17.11) than discounted ($12.60; descriptive comparison). It doesn't need promotions (H1).
-* **Mobile app** has a 50.91% discount rate (check-level promos; $0 item-level discounts) on only 7,486 lines / 1,197 orders and ≈$17.6K gross item sales — the digital strategy needs rethinking (H5).
+* **Drive Thru** (17.99M lines, 4.18M orders, $56.79M check-level gross, $13.59 avg check) operates at just 4.66% of orders with discount and **$0 item-level discounts** — the lowest among promoted channels (DoorDash has 0% but is a third-party channel without pricing control). It doesn't need promotions (H1).
+* **Mobile app** has a 53.88% discount rate (check-level promos; $0 item-level discounts) on only 7,486 lines / 1,197 orders and $21.4K check-level gross — the digital strategy needs rethinking (H5).
 * **DoorDash** ($7.51M check-level gross, 310,917 orders, $24.14 avg check) and **UberEats** ($2.31M check-level, 87,187 orders, $26.55 avg) operate at 0% and 0.08% discount respectively — third-party delivery isn't a discount channel, it's a reach channel.
 * To Go and Drive Thru together account for ~63% of all transactions.
 
@@ -113,7 +113,7 @@ The Gold tables enable insights that were not visible in the raw 85M-row CSVs. B
 | H2 | Steak Soft Taco canibalized its price | ✅ Confirmed — 45.8% item-discount lines (highest), $233K lost at item level |
 | H3 | Cutting discounts didn't cause traffic drop | ✅ Confirmed — traffic held steady (154–223 orders/store/day) as discounts fell 22% → 6% |
 | H4 | Happy hour opportunity 1–3 PM (post-lunch valley) | ✅ Confirmed — revenue dips at 14:00 (5.73% of daily) vs peak at 17:00 (12.1%) |
-| H5 | App discounts disproportionate to volume | ✅ Confirmed — 51% discount rate on 1,197 orders |
+| H5 | App discounts disproportionate to volume | ✅ Confirmed — 53.9% discount rate on 1,197 orders |
 | H6 | Weekend promos to even out traffic | ⚠️ Evaluate — weekend traffic is lower but requires A/B test |
 | H7 | Small-order discounts don't pay off | ⚠️ Evaluate — 40% of discounts on <$10 orders, needs A/B |
 | H8 | Sides/condiments are giveaways | ⚠️ Revisit — only ~$80K in item-level discounts; needs incremental basket analysis |
@@ -214,20 +214,23 @@ Records that fail outlier filters (quantity > 50, menu_price > $50) are written 
 
 ## Data dictionary (Gold tables)
 
-All tables are in `workspace.default`. `transactions` = non-Void Silver rows; `orders` = `COUNT(DISTINCT store_id || '-' || check_number)` (undercounts ~52K orders — the correct key is store+date+check, since `check_number` is reused across dates). **Metric semantics (audit 2026-10-28):** `total`, `total_discount`, `tax` and `order_voided` are check-level amounts repeated on every line of a check, so all `SUM(total)` / `SUM(total_discount)` figures (revenue, discount_amount) are inflated ~×6.0 / ×5.2; `menu_price`, `quantity` and `item_discount` are line-level. Shares, rates and counts remain valid.
+All tables are in `workspace.default`. Grain notes: `transactions` = non-Void Silver rows (POS lines); `orders` = distinct `store_id + date + check_number` (Phase 3 key — a store+check key without `date` undercounts by ~52K because `check_number` is reused across dates). **Metric conventions (Phase 3):** `total`, `total_discount`, `tax` and `order_voided` are check-level amounts repeated on every line of a check, so every Gold table counts each order once via `MAX(total)` (`revenue_gross`); `menu_price`, `quantity` and `item_discount` are line-level. Shares, rates and counts are unaffected by the convention.
 
 ### `taco_bueno_gold_monthly`
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `month` | DATE | First day of the calendar month (DATE_TRUNC('month', date)) |
+| `month` | TIMESTAMP | First day of the calendar month (DATE_TRUNC('month', date)) |
 | `transactions` | BIGINT | Non-Void transaction lines in the month |
-| `orders` | BIGINT | Distinct orders (store_id + check_number) |
-| `revenue` | DOUBLE | SUM(total) |
-| `avg_order_value` | DOUBLE | revenue / orders |
-| `discount_amount` | DOUBLE | SUM(total_discount) |
-| `discount_rate_pct` | DOUBLE | % of transactions with total_discount > 0 |
-| `active_stores` | INT | Distinct store_id in the month |
+| `orders` | BIGINT | Distinct orders (store+date+check) |
+| `revenue_gross` | DOUBLE | Σ MAX(total) per order (check level, once per order) |
+| `revenue_net` | DOUBLE | revenue_gross − check-level discount |
+| `avg_order_value` | DOUBLE | revenue_gross / orders |
+| `discount_amount_check` | DOUBLE | Σ MAX(total_discount) per order |
+| `discount_amount_item` | DOUBLE | Σ item_discount (line level) |
+| `pct_orders_with_discount` | DECIMAL(27,2) | % of orders with a check-level discount |
+| `pct_lines_in_discounted_check` | DECIMAL(27,2) | % of lines inside discounted checks |
+| `active_stores` | BIGINT | Distinct store_id in the month |
 
 ### `taco_bueno_gold_product`
 
@@ -237,13 +240,12 @@ All tables are in `workspace.default`. `transactions` = non-Void Silver rows; `o
 | `report_group` | STRING | Category group (e.g. '(M) Tacos') |
 | `transactions` | BIGINT | Non-Void transaction lines |
 | `units_sold` | BIGINT | SUM(quantity) |
-| `revenue` | DOUBLE | SUM(total) |
-| `discounted_transactions` | BIGINT | Count of rows with total_discount > 0 |
-| `discount_rate_pct` | DOUBLE | discounted_transactions / transactions * 100 |
-| `discount_amount` | DOUBLE | SUM(total_discount) |
-| `discount_per_unit` | DOUBLE | discount_amount / units_sold |
-| `avg_ticket_discounted` | DOUBLE | AVG(total) when total_discount > 0 |
-| `avg_ticket_non_discounted` | DOUBLE | AVG(total) when total_discount = 0 |
+| `gross_item_sales` | DOUBLE | Σ menu_price × quantity (item level) |
+| `item_discount_amount` | DOUBLE | Σ item_discount (item level — check-level discounts are NOT attributed to products) |
+| `net_item_revenue` | DOUBLE | gross_item_sales − item_discount_amount |
+| `pct_lines_item_discount` | DECIMAL(4,2) | % of lines with item_discount > 0 |
+| `pct_lines_in_discounted_check` | DECIMAL(4,2) | % of lines inside discounted checks |
+| `item_discount_per_unit` | DOUBLE | item_discount_amount / units_sold |
 
 ### `taco_bueno_gold_channel`
 
@@ -251,26 +253,26 @@ All tables are in `workspace.default`. `transactions` = non-Void Silver rows; `o
 | --- | --- | --- |
 | `channel` | STRING | Sales channel from `pop` (Drive Thru, To Go, Online: DoorDash, Mobile, etc.) |
 | `transactions` | BIGINT | Non-Void transaction lines |
-| `orders` | BIGINT | Distinct orders |
-| `revenue` | DOUBLE | SUM(total) |
-| `avg_order_value` | DOUBLE | revenue / orders |
-| `discount_amount` | DOUBLE | SUM(total_discount) |
-| `discount_rate_pct` | DOUBLE | % of transactions with discount |
-| `avg_ticket_discounted` | DOUBLE | AVG(total) when discounted |
-| `avg_ticket_non_discounted` | DOUBLE | AVG(total) when not discounted |
-| `active_stores` | INT | Distinct store_id in channel |
+| `orders` | BIGINT | Distinct orders; a mixed-channel check (58 in the dataset, WARN `checks_canal_mixo`) is attributed to its dominant channel |
+| `revenue_gross` | DOUBLE | Check-level gross, once per order |
+| `revenue_net` | DOUBLE | Gross − check-level discount |
+| `avg_order_value` | DOUBLE | revenue_gross / orders |
+| `discount_amount_check` | DOUBLE | Check-level discount |
+| `discount_amount_item` | DOUBLE | Σ item_discount (line level, stays in the line's real channel) |
+| `pct_orders_with_discount` | DECIMAL(4,2) | % of orders with a check-level discount |
+| `active_stores` | BIGINT | Distinct store_id in channel |
 
 ### `taco_bueno_gold_hourly`
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `hour_of_day` | INT | Hour extracted from begin_time (0–23) |
+| `hour_of_day` | INT | Hour of the check: HOUR(MAX(begin_time)) (0–23) |
 | `transactions` | BIGINT | Non-Void transaction lines |
-| `orders` | BIGINT | Distinct orders |
-| `revenue` | DOUBLE | SUM(total) |
-| `avg_ticket` | DOUBLE | AVG(total) |
-| `discount_amount` | DOUBLE | SUM(total_discount) |
-| `discount_rate_pct` | DOUBLE | % of transactions with discount |
+| `orders` | BIGINT | Distinct orders (store+date+check) |
+| `revenue_gross` | DOUBLE | Check-level gross, once per order |
+| `avg_order_value` | DOUBLE | revenue_gross / orders |
+| `discount_amount_check` | DOUBLE | Check-level discount |
+| `pct_orders_with_discount` | DECIMAL(4,2) | % of orders with a check-level discount |
 
 ### `taco_bueno_gold_dayofweek`
 
@@ -281,25 +283,28 @@ All tables are in `workspace.default`. `transactions` = non-Void Silver rows; `o
 | `is_weekend` | BOOLEAN | True for Saturday and Sunday |
 | `store_days` | BIGINT | Distinct store_id × date combinations |
 | `transactions` | BIGINT | Non-Void transaction lines |
-| `orders` | BIGINT | Distinct orders |
-| `avg_orders_per_store_day` | DOUBLE | orders / store_days |
-| `revenue` | DOUBLE | SUM(total) |
-| `discount_rate_pct` | DOUBLE | % of transactions with discount |
+| `orders` | BIGINT | Distinct orders (store+date+check) |
+| `avg_orders_per_store_day` | DECIMAL(24,1) | orders / store_days |
+| `revenue_gross` | DOUBLE | Check-level gross, once per order |
+| `revenue_net` | DOUBLE | Gross − check-level discount |
+| `discount_amount_check` | DOUBLE | Check-level discount |
+| `pct_orders_with_discount` | DECIMAL(4,2) | % of orders with a check-level discount |
+| `pct_lines_in_discounted_check` | DECIMAL(4,2) | % of lines inside discounted checks |
 
 ### `taco_bueno_gold_promo_effectiveness`
 
-Product × channel combination table for discount effectiveness analysis.
+Month × discount-segment table (`Con descuento` / `Sin descuento`) for discount effectiveness analysis — 21 months × 2 segments.
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `menu_item` | STRING | Product name |
-| `channel` | STRING | Sales channel |
-| `transactions` | BIGINT | Non-Void transaction lines |
-| `revenue` | DOUBLE | SUM(total) |
-| `discount_amount` | DOUBLE | SUM(total_discount) |
-| `discount_rate_pct` | DOUBLE | % of transactions with discount |
-| `avg_ticket_discounted` | DOUBLE | AVG(total) when discounted |
-| `avg_ticket_non_discounted` | DOUBLE | AVG(total) when not discounted |
+| `month` | TIMESTAMP | First day of the calendar month |
+| `segment` | STRING | `Con descuento` / `Sin descuento` (check-level discount > 0) |
+| `orders` | BIGINT | Distinct orders in the segment |
+| `revenue_gross` | DOUBLE | Check-level gross, once per order |
+| `revenue_net` | DOUBLE | Gross − check-level discount |
+| `avg_order_value` | DOUBLE | revenue_gross / orders |
+| `discount_amount_check` | DOUBLE | Check-level discount |
+| `revenue_per_discount_dollar` | DOUBLE | revenue_gross / discount_amount_check — descriptive ROI proxy (not causal) |
 
 ### Silver table: `taco_bueno_silver`
 
@@ -329,10 +334,11 @@ Grain: one row = one unique POS transaction line (store × date × check × item
 
 ## Roadmap
 
-* [ ] **Fix the Gold tables to check/item-level amounts** (revenue per check, discounts via `SUM(item_discount)` or per-check totals, orders keyed by store+date+check) — current absolute dollars are inflated ~×6; see PROJECT_SUMMARY §8
+* [x] Check/item-level Gold amounts, orders keyed by store+date+check (done — Phase 3; both conventions preserved in `kpi_snapshot.metric_convention`)
 * [ ] Email/webhook notifications when a Job fails (the 2026-10-28 weekly run 443911298462218 failed silently)
-* [ ] Consolidate orchestration into a single Job (pause 2 of the 3 redundant jobs) and investigate the failed weekly run
-* [ ] Incremental processing in the Silver layer (vs. full recompute)
+* [ ] Investigate the failed weekly run 443911298462218 (2026-10-28)
+* [x] Consolidate orchestration into a single active Job (Mensual; Semanal/Quincenal paused since 2026-11-04)
+* [x] Incremental per-file ingestion in the Silver layer (done — Phase 4, `taco_bueno_ingested_files` ledger)
 * [ ] Lakeview dashboard on top of the Gold tables
 * [ ] A/B experiments to validate causal hypotheses (H1–H8)
 
